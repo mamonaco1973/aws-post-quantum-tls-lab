@@ -98,8 +98,11 @@ cat > /var/www/lab/index.html <<'EOF'
     /* ---------------------------------------------------------------- header */
     .eyebrow { font-size: 15px; letter-spacing: .32em; text-transform: uppercase;
                color: var(--muted); font-weight: 600; }
-    .head { display: flex; align-items: flex-end; justify-content: space-between;
-            gap: 32px; margin-top: 14px; flex-wrap: wrap; }
+    /* The badge always sits on its own row under the policy line. Beside
+       the title it fit on :443 but wrapped on :8443, so the diagram moved
+       between pages and a crossfade jumped instead of only recolouring. */
+    .head { display: flex; flex-direction: column; align-items: flex-start;
+            gap: 32px; margin-top: 14px; }
     h1 { margin: 0; font-size: clamp(40px, 4.4vw, 76px); line-height: 1.02;
          font-weight: 800; letter-spacing: -.02em; }
     h1 .port { color: var(--accent); }
