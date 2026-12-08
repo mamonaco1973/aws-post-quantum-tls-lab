@@ -6,14 +6,12 @@ from inline SVG, so a `prefers-color-scheme` media query inside the document
 is silently dropped. The README pairs them with <picture>, which GitHub does
 honour.
 
-  architecture-{light,dark}.svg — top: the visitor, Route 53, the NGINX +
-                                  Apache server with certbot, and the ACM ACME
-                                  endpoint, binding and certificate inventory.
-                                  Bottom (03-lb, options 2 and 3): the ALB
-                                  and NLB with their ACM certificate, the
-                                  plain, broken (test) and ten-year
-                                  backends behind both in private subnets,
-                                  and their NAT gateway.
+  architecture-{light,dark}.svg — the workstation's handshakes with the
+                                  ALB and the NLB (443 classic, 8443
+                                  post-quantum on each),
+                                  their ACM certificate and S3 handshake logs,
+                                  the NGINX backend and its NAT gateway. Edge
+                                  colour shows the key exchange negotiated.
 
 Run:  python make_diagram.py
 """
@@ -88,50 +86,36 @@ def _esc(s):
 # ==============================================================================
 # Layout
 # ==============================================================================
+#
+# Edge colour carries the key exchange: amber is classical (X25519), green
+# is hybrid post-quantum (X25519MLKEM768). Dashed edges are DNS, the
+# certificate and the logs.
+# ==============================================================================
 
-AW, AH = 1860, 1600
+AW, AH = 1860, 900
 NH = 96                                    # node height
 TITLE_PX, SUB_PX, EDGE_PX = 24, 16, 16
 
-AWS_BOX = (380, 30, 1440, 1540)            # x, y, w, h
-EC2_BOX = (420, 250, 650, 440)
-LB_BOX = (420, 760, 1360, 780)             # 03-lb: its own VPC
+AWS_BOX = (380, 30, 1440, 840)             # x, y, w, h
 
 # id: (x, y, width, colour key, icon, title, subtitle)
 NODES = {
-    "visitor":  (40, 330, 290, "purple", "globe", "Browser",
-                 "https://acme-lab…"),
-    "route53":  (420, 90, 380, "navy", "signpost", "Route 53",
-                 "A + alias records · validation CNAMEs"),
-    "nginx":    (450, 330, 280, "green", "lock", "NGINX :443",
-                 "TLS + reverse proxy"),
-    "apache":   (760, 330, 280, "red", "server", "Apache",
-                 "127.0.0.1:8080"),
-    "certbot":  (450, 550, 590, "amber", "refresh", "certbot",
-                 "ACME client · private key stays here"),
-    "endpoint": (1200, 90, 580, "blue", "badge", "ACM ACME endpoint",
-                 "pre-approved domain · Amazon Trust Services"),
-    "eab":      (1200, 300, 420, "pink", "key", "External account binding",
-                 "issuer role, acme-lab only"),
-    "acm":      (1200, 550, 580, "blue", "files", "ACM certificates",
-                 "45-day · key pair origin ACME"),
-    # 03-lb: options 2 and 3, plus the broken test
-    "visitor2": (40, 1060, 290, "purple", "globe", "Browser",
-                 "https://alb-lab… / nlb-lab…"),
-    "alb":      (450, 840, 360, "green", "split", "ALB :443",
-                 "HTTPS · path routing"),
-    "lbcert":   (450, 1060, 360, "blue", "files", "ACM certificate",
-                 "DNS-validated · auto-renewed"),
-    "nlb":      (450, 1280, 360, "amber", "network", "NLB :443 · :8443 · :9443",
-                 "TLS listeners"),
-    "plain":    (1290, 840, 440, "navy", "server", "Plain · option 2",
-                 "NGINX :80 · plain HTTP"),
-    "selfsig":  (1290, 1060, 440, "red", "server", "Broken · test",
-                 "NGINX :443 · expired · wrong name"),
-    "tenyear":  (1290, 1280, 440, "green", "server", "Ten-year · option 3",
-                 "NGINX :443 · self-signed · ten years"),
-    "nat":      (450, 1420, 360, "navy", "network", "NAT gateway",
-                 "public subnet · outbound only"),
+    "client":  (40, 465, 300, "purple", "globe", "Workstation",
+                "OpenSSL 3.5 · validate.sh"),
+    "route53": (470, 70, 530, "navy", "signpost", "Route 53",
+                "pq-alb + pq-nlb aliases · validation CNAMEs"),
+    "alb":     (470, 290, 530, "blue", "split", "ALB :443 · :8443",
+                "classic policy · post-quantum policy"),
+    "s3":      (470, 465, 255, "pink", "files", "S3 logs",
+                "tls_keyexchange"),
+    "acm":     (745, 465, 255, "blue", "badge", "ACM cert",
+                "RSA · DNS-validated"),
+    "nlb":     (470, 640, 530, "amber", "network", "NLB :443 · :8443",
+                "classic policy · post-quantum policy"),
+    "backend": (1320, 460, 460, "green", "server", "NGINX :443 · :8443",
+                "Ubuntu 26.04 · OpenSSL 3.5 · private"),
+    "nat":     (1320, 760, 460, "navy", "network", "NAT gateway",
+                "public subnet · outbound only"),
 }
 
 
@@ -141,71 +125,48 @@ def _r(nid):
     return x, y, x + w, y + NH, x + w / 2, y + NH / 2
 
 
-_EP_L = _r("endpoint")[0]
-_ALB_R, _NLB_R = _r("alb")[2], _r("nlb")[2]
-_BK_L = _r("plain")[0] - 5                 # all backends share a left edge
-_ALB_Y, _NLB_Y = _r("alb")[5], _r("nlb")[5]
-_ALB_TRUNK, _NLB_TRUNK = 1130, 1010
-_V2_R, _V2_Y = _r("visitor2")[2], _r("visitor2")[5]
-_CB_R = _r("certbot")[2]
-_VIS_CX = _r("visitor")[4]
+_CL_T, _CL_B, _CL_R = _r("client")[1], _r("client")[3], _r("client")[2]
+_LB_L, _LB_R = _r("alb")[0] - 5, _r("alb")[2]
+_BK_L, _BK_B = _r("backend")[0] - 5, _r("backend")[3] + 5
+_LBL_X = 362                               # client edge labels, left of AWS
 
 # id: (path, colour key, label, label_x, label_y, anchor, dashed)
 EDGES = {
-    "e_dns":     (f"M{_VIS_CX},{_r('visitor')[1]} V{_r('route53')[5]} "
-                  f"H{_r('route53')[0] - 5}", "navy", "DNS lookup",
-                  _VIS_CX + 12, 220, "start", True),
-    "e_https":   (f"M{_r('visitor')[2]},{_r('nginx')[5]} "
-                  f"L{_r('nginx')[0] - 5},{_r('nginx')[5]}", "purple", "HTTPS",
-                  (_r("visitor")[2] + _r("nginx")[0]) / 2, _r("nginx")[5] - 14,
-                  "middle", False),
-    "e_proxy":   (f"M{_r('nginx')[2]},{_r('nginx')[5]} "
-                  f"L{_r('apache')[0] - 5},{_r('nginx')[5]}", "green", "", 0, 0,
-                  "start", False),
-    "e_reload":  (f"M{_r('nginx')[4]},{_r('certbot')[1]} "
-                  f"L{_r('nginx')[4]},{_r('nginx')[3] + 5}", "amber",
-                  "deploy hook: reload", _r("nginx")[4] + 14,
-                  (_r("nginx")[3] + _r("certbot")[1]) / 2 + 6, "start", True),
-    "e_cname":   (f"M{_EP_L},118 L{_r('route53')[2] + 5},118", "blue",
-                  "writes validation CNAME (once)",
-                  (_EP_L + _r("route53")[2]) / 2, 106, "middle", True),
-    "e_order":   (f"M{_CB_R},572 H1100 V162 H{_EP_L - 5}", "amber",
-                  "ACME order + CSR", 1110, 236, "start", False),
-    "e_eab":     (f"M{_CB_R},620 H1150 V{_r('eab')[5]} H{_r('eab')[0] - 5}",
-                  "pink", "EAB key ID + MAC (once)", 1160, 476, "start", False),
-    "e_issue":   (f"M1720,{_r('endpoint')[3]} L1720,{_r('acm')[1] - 5}",
-                  "blue", "issued certs", 1710, 470, "end", False),
-    # 03-lb: options 2 and 3, plus the broken test
-    "e_nat":     (f"M{_r('tenyear')[4]},{_r('tenyear')[3]} "
-                  f"V{_r('nat')[5]} H{_r('nat')[2] + 5}", "navy",
-                  "backends' only way out: apt + SSM", _r("tenyear")[4] - 12,
-                  _r("nat")[5] - 12, "end", True),
-    "e_v2alb":   (f"M{_V2_R},{_V2_Y - 20} H372 V{_ALB_Y} H{_r('alb')[0] - 5}",
-                  "purple", "HTTPS", 362, 990, "end", False),
-    "e_v2nlb":   (f"M{_V2_R},{_V2_Y + 20} H372 V{_NLB_Y} H{_r('nlb')[0] - 5}",
-                  "purple", "TLS", 362, 1200, "end", False),
-    "e_certalb": (f"M{_r('lbcert')[4]},{_r('lbcert')[1]} "
-                  f"V{_r('alb')[3] + 5}", "blue", "", 0, 0, "start", True),
-    "e_certnlb": (f"M{_r('lbcert')[4]},{_r('lbcert')[3]} "
-                  f"V{_r('nlb')[1] - 5}", "blue", "", 0, 0, "start", True),
-    "e_albA":    (f"M{_ALB_R},{_ALB_Y - 24} H{_ALB_TRUNK} "
-                  f"V{_r('plain')[5] - 24} H{_BK_L}", "green", "/http/*",
-                  _BK_L - 8, _r("plain")[5] - 32, "end", False),
-    "e_nlbA":    (f"M{_NLB_R},{_NLB_Y + 24} H{_NLB_TRUNK} "
-                  f"V{_r('plain')[5] + 24} H{_BK_L}", "amber", "TLS :443",
-                  _BK_L - 8, _r("plain")[5] + 44, "end", False),
-    "e_albB":    (f"M{_ALB_R},{_ALB_Y - 24} H{_ALB_TRUNK} "
-                  f"V{_r('selfsig')[5] - 24} H{_BK_L}", "green", "/tls/*",
-                  _BK_L - 8, _r("selfsig")[5] - 32, "end", False),
-    "e_nlbB":    (f"M{_NLB_R},{_NLB_Y + 24} H{_NLB_TRUNK} "
-                  f"V{_r('selfsig')[5] + 24} H{_BK_L}", "amber", "TLS :8443",
-                  _BK_L - 8, _r("selfsig")[5] + 44, "end", False),
-    "e_albC":    (f"M{_ALB_R},{_ALB_Y - 24} H{_ALB_TRUNK} "
-                  f"V{_r('tenyear')[5] - 24} H{_BK_L}", "green", "/tls10y/*",
-                  _BK_L - 8, _r("tenyear")[5] - 32, "end", False),
-    "e_nlbC":    (f"M{_NLB_R},{_NLB_Y + 24} H{_NLB_TRUNK} "
-                  f"V{_r('tenyear')[5] + 24} H{_BK_L}", "amber", "TLS :9443",
-                  _BK_L - 8, _r("tenyear")[5] + 44, "end", False),
+    # Workstation: DNS, then one handshake per listener.
+    "e_dns":   (f"M80,{_CL_T} V118 H{_r('route53')[0] - 5}", "navy",
+                "DNS lookup", 92, 108, "start", True),
+    "e_alb1":  (f"M150,{_CL_T} V315 H{_LB_L}", "amber", ":443",
+                _LBL_X, 307, "end", False),
+    "e_alb2":  (f"M250,{_CL_T} V360 H{_LB_L}", "green", ":8443",
+                _LBL_X, 352, "end", False),
+    "e_nlb1":  (f"M260,{_CL_B} V660 H{_LB_L}", "amber", ":443",
+                _LBL_X, 652, "end", False),
+    "e_nlb2":  (f"M190,{_CL_B} V690 H{_LB_L}", "green", ":8443",
+                _LBL_X, 682, "end", False),
+    "e_logsh": (f"M{_r('s3')[0]},{_r('s3')[5]} H{_CL_R + 5}", "pink",
+                "logs.sh", (_CL_R + _r('s3')[0]) / 2, _r("s3")[5] - 10,
+                "middle", True),
+    # Load balancers: logs and certificate.
+    "e_alblog": (f"M560,{_r('alb')[3]} V{_r('s3')[1] - 5}", "pink",
+                 "connection logs", 572, 433, "start", True),
+    "e_nlblog": (f"M560,{_r('nlb')[1]} V{_r('s3')[3] + 5}", "pink",
+                 "access logs", 572, 610, "start", True),
+    "e_certa":  (f"M{_r('acm')[4]},{_r('acm')[1]} V{_r('alb')[3] + 5}",
+                 "blue", "", 0, 0, "start", True),
+    "e_certn":  (f"M{_r('acm')[4]},{_r('acm')[3]} V{_r('nlb')[1] - 5}",
+                 "blue", "", 0, 0, "start", True),
+    # ALB to backend: ML-KEM from both listeners.
+    "e_ab1":   (f"M{_LB_R},315 H1160 V474 H{_BK_L}", "green", "→ :443",
+                1012, 307, "start", False),
+    "e_ab2":   (f"M{_LB_R},360 H1140 V494 H{_BK_L}", "green", "→ :8443",
+                1012, 352, "start", False),
+    # NLB to backend: follows the listener's policy.
+    "e_nb1":   (f"M{_LB_R},660 H1380 V{_BK_B}", "amber", "→ :443",
+                1012, 652, "start", False),
+    "e_nb2":   (f"M{_LB_R},690 H1460 V{_BK_B}", "green", "→ :8443",
+                1012, 682, "start", False),
+    "e_nat":   (f"M1720,{_r('backend')[3]} V{_r('nat')[1] - 5}", "navy",
+                "apt + SSM", 1732, 668, "start", True),
 }
 
 
@@ -254,15 +215,32 @@ def _box(box, label, t, dashed):
             f'{_esc(label)}</text>')
 
 
+def _legend(t):
+    """Key: what the edge colours and dashes mean."""
+    x, y = 1100, 80
+    rows = [("amber", False, "classical key exchange (X25519)"),
+            ("green", False, "hybrid post-quantum (X25519MLKEM768)"),
+            ("muted", True, "DNS, certificate, logs")]
+    out = []
+    for i, (key, dashed, text) in enumerate(rows):
+        yy = y + i * 32
+        dash = ' stroke-dasharray="7 6"' if dashed else ""
+        out.append(f'<line x1="{x}" y1="{yy}" x2="{x + 50}" y2="{yy}" '
+                   f'stroke="{t[key]}" stroke-width="3"{dash}/>')
+        out.append(f'<text x="{x + 64}" y="{yy + 6}" font-family="{FONT}" '
+                   f'font-size="{EDGE_PX}" fill="{t["text"]}">{_esc(text)}</text>')
+    return "".join(out)
+
+
 def build_architecture(t):
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{AW}" height="{AH}" '
            f'viewBox="0 0 {AW} {AH}" role="img" '
-           f'aria-label="A browser reaches NGINX on an EC2 instance over HTTPS; '
-           f'NGINX proxies to Apache. certbot on the instance gets the '
-           f'certificate from the ACM ACME endpoint, which approved the domain '
-           f'through a Route 53 CNAME. Below, an ALB and an NLB end TLS with a '
-           f'regular ACM certificate and forward to a plain HTTP backend and '
-           f'to a backend with an expired self-signed certificate">', "<defs>"]
+           f'aria-label="A workstation with OpenSSL 3.5 connects to an ALB on '
+           f'443 (classic policy, X25519) and 8443 (post-quantum policy, '
+           f'X25519MLKEM768), and to an NLB on the same two ports. Both load '
+           f'balancers use one ACM certificate and log each handshake key '
+           f'exchange to S3. The ALB reaches the NGINX backend with ML-KEM '
+           f'from both listeners; the NLB follows each listener policy.">', "<defs>"]
     # One marker per edge: a shared marker cannot carry per-edge colour.
     for eid, spec in EDGES.items():
         out.append(
@@ -272,14 +250,13 @@ def build_architecture(t):
     out.append("</defs>")
     out.append(f'<rect width="{AW}" height="{AH}" fill="{t["bg"]}"/>')
 
-    out.append(_box(AWS_BOX, "AWS · us-east-1", t, dashed=True))
-    out.append(_box(EC2_BOX, "EC2 · Ubuntu 24.04 · Elastic IP", t, dashed=False))
-    out.append(_box(LB_BOX, "Load balancers · own VPC · LBs and NAT public, backends private", t, dashed=False))
-    # The point of the broken test, under its backend.
-    bx, by = _r("selfsig")[0], _r("selfsig")[3]
-    out.append(f'<text x="{bx}" y="{by + 34}" font-family="{FONT}" '
-               f'font-size="{EDGE_PX}" font-weight="600" fill="{t["red"]}">'
-               f'Neither load balancer checks this certificate</text>')
+    out.append(_box(AWS_BOX, "AWS · us-east-1 · LBs and NAT public, backend private", t, dashed=True))
+    out.append(_legend(t))
+    # The surprise from testing, above the backend.
+    bx, by = _r("backend")[0], _r("backend")[1]
+    out.append(f'<text x="{bx}" y="{by - 14}" font-family="{FONT}" '
+               f'font-size="{EDGE_PX}" font-weight="600" fill="{t["green"]}">'
+               f'The ALB uses ML-KEM to its target even from :443</text>')
 
     for eid in EDGES:
         out.append(edge_svg(eid, t))

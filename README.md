@@ -1,247 +1,146 @@
-# The Certificate Apocalypse on AWS — ACM, ACME and Load Balancers
+# Post-Quantum TLS on AWS — ALB and NLB, Classic versus ML-KEM
 
-Public TLS certificates are about to stop being something you renew once a
-year. The CA/Browser Forum's ballot SC-081 cuts the maximum lifetime of a
-publicly trusted certificate in three steps, and cuts how long a CA may reuse
-a domain validation along with it:
+Traffic you encrypt today can be recorded today and decrypted later. A large
+enough quantum computer would break the elliptic-curve key exchange (X25519,
+P-256) that protects almost every TLS connection, and an attacker doesn't
+need that computer yet to collect the ciphertext. This is the **"harvest
+now, decrypt later"** problem. It is why the TLS key exchange is the first
+part of the internet moving to post-quantum cryptography.
 
-| From | Maximum certificate lifetime | Domain validation reuse |
-|---|---|---|
-| before March 2026 | 398 days | 398 days |
-| 15 March 2026 | **200 days** | 200 days |
-| 15 March 2027 | **100 days** | 100 days |
-| 15 March 2029 | **47 days** | **10 days** |
+The fix that browsers, OpenSSL and AWS have settled on is a **hybrid key
+exchange**: **X25519MLKEM768** runs classical X25519 and **ML-KEM-768**
+(the NIST post-quantum KEM, FIPS 203) side by side and combines the two
+secrets. An attacker has to break both. Chrome, Edge and Firefox already
+offer it by default, and so does **OpenSSL 3.5**.
 
-At 47 days, every public certificate in an estate is renewed seven or eight
-times a year. A calendar reminder, a ticket to the security team, a `.pfx`
-pasted into a console: anything that involves a person turns into an outage
-waiting to happen. The only certificates that survive are the ones **nobody
-renews by hand**.
+Since November 2025, **Application and Network Load Balancers** support it
+too, through security policies with `PQ` in their names. It is **opt-in**:
+a listener keeps its classical policy until you change it. Nothing else
+changes and it costs nothing extra. The certificate stays the same (still
+RSA or ECDSA), and clients that don't know ML-KEM still connect.
 
-This project is a working lab for that problem on AWS. It builds the three
-ways to run HTTPS for a site on EC2, side by side:
+This lab puts the two side by side on **one ALB and one NLB**:
 
-1. **Option 1: ACME on the instance.** The server presents a public
-   certificate itself, with no load balancer in front, and an ACME client
-   renews it. **AWS Certificate Manager's ACME endpoint** lets certbot get
-   publicly trusted Amazon certificates (already 45 days long) with no
-   HTTP-01 or DNS-01 challenge, while the private key stays on the instance
-   and ACM still lists every certificate in its inventory.
-2. **Option 2: plain HTTP behind a load balancer.** A regular ACM certificate
-   on an ALB or NLB, and plain HTTP from the load balancer to the instance.
-   ACM renews the certificate on its own however short lifetimes get, so it
-   is already solved.
-3. **Option 3: re-encrypt with a ten-year certificate.** The same ACM
-   certificate on the load balancer, and TLS again to the instance. Neither
-   the ALB nor the NLB checks the certificate a target presents, so the
-   instance can use a **ten-year self-signed certificate** that drops out of
-   the renewal problem entirely. **This is the recommended setup.**
+* **Port 443** uses a classic policy (`ELBSecurityPolicy-TLS13-1-2-2021-06`).
+* **Port 8443** uses a post-quantum policy
+  (`ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`).
 
-To prove that the load balancers really don't check, the lab adds a
-**broken backend**: its certificate is expired, self-signed and names the
-wrong host, and both load balancers use it anyway. It is a test, not an
-option.
+Behind both sits one NGINX backend on Ubuntu 26.04 with OpenSSL 3.5. Every
+URL serves a demo page that draws the request's two hops, browser to load
+balancer and load balancer to server, each coloured amber for classical or
+green for post-quantum. `validate.sh` checks each listener with the
+`openssl` on your workstation. Both load balancers log the key exchange of
+every client handshake to S3, and `logs.sh` reads it back.
 
-It uses **Terraform** (the `aws` and `awscc` providers) and a few shell
-scripts to build, prove, renew and tear down the lab.
+It uses **Terraform** and a few shell scripts to build, prove and tear down
+the lab.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
-  <img alt="A browser reaches NGINX on an EC2 instance over HTTPS and NGINX proxies to Apache. certbot on the instance reads the EAB key once, sends ACME orders to the ACM ACME endpoint and reloads NGINX when a certificate lands. The endpoint approved the domain through a Route 53 validation CNAME and records each issued certificate in ACM. Below, in a second VPC, an ALB and an NLB end TLS with a regular ACM certificate and forward to a plain HTTP backend, to a backend whose self-signed certificate is expired and names the wrong host, and to a backend with a ten-year self-signed certificate; neither load balancer checks the backend certificate" src="architecture-light.svg">
+  <img alt="A workstation with OpenSSL 3.5 connects to an ALB on 443 with the classic policy, which negotiates X25519, and on 8443 with the post-quantum policy, which negotiates X25519MLKEM768. It connects to an NLB on the same two ports. Both load balancers use one ACM certificate and write each handshake's key exchange to an S3 bucket that logs.sh reads. The ALB reaches the NGINX backend with ML-KEM from both listeners. The NLB follows each listener's policy. The backend sits in a private subnet and reaches out through a NAT gateway." src="architecture-light.svg">
 </picture>
 
 Regenerate the diagrams with `python make_diagram.py`.
 
-## The three options
+## Classic and post-quantum listeners
 
-The options differ in which certificates exist and who renews them:
+| Listener | Policy | Key exchange groups | Result with OpenSSL 3.5 |
+|---|---|---|---|
+| ALB / NLB `:443` | `ELBSecurityPolicy-TLS13-1-2-2021-06` | classical only | `X25519` |
+| ALB / NLB `:8443` | `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09` | `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, plus classical | `X25519MLKEM768` |
 
-| Option | Client sees | Load balancer to instance | Certificate on the instance | Who renews | In the lab |
-|---|---|---|---|---|---|
-| **1. ACME on the instance** | the instance's own cert | (no load balancer) | public, 45 days | certbot, against ACM's ACME endpoint | the `acme-lab` server |
-| **2. Plain HTTP behind a load balancer** | ACM cert on the load balancer | plain HTTP | none | ACM | the plain backend |
-| **3. Re-encrypt with a ten-year certificate** | ACM cert on the load balancer | TLS again | self-signed, ten years | ACM; nobody for the backend | the ten-year backend |
+AWS publishes six `-PQ-2025-09` policies for each load balancer type, with
+the same TLS version and cipher range as their classical counterparts, plus
+FIPS variants. `TLS13-1-2-Res-PQ` is the one AWS recommends. It allows TLS
+1.3 and 1.2, so the lab can show that a TLS 1.2 client still connects (with
+a classical exchange). `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09` is the strict
+choice that refuses TLS 1.2. Hybrid key exchange only exists in TLS 1.3.
+Both policies are Terraform variables (`classic_policy`, `pq_policy`).
 
-* **Option 1** is the case lifetimes really hurt: a public certificate on a
-  machine AWS does not manage. Something on the instance has to renew it every
-  few weeks, reload the web server, and do it without anyone watching. That
-  is an ACME client's whole job, and ACM's ACME endpoint lets it do that
-  against Amazon's CA with AWS-side approval and inventory.
-* **Options 2 and 3** keep the public certificate where AWS manages it. In
-  November 2026 ACM already issues load balancer certificates for about 198
-  days, under the 200-day limit, and it will keep shortening them without any
-  change on your side. ACM certificates cannot leave AWS, so this only covers
-  what sits behind ELB, CloudFront or API Gateway.
-* **Option 3** adds encryption on the last hop. Because no load balancer
-  validates the target, the backend certificate is not part of the
-  apocalypse: issue it once for ten years and forget it.
+### Why ports, not paths
 
-Options 2 and 3 are each built behind both an **ALB** and an **NLB**, next to
-the **broken backend** that proves neither load balancer checks.
+A security policy belongs to a **listener**. The key exchange is settled
+during the TLS handshake, before the ALB has seen a host name in a request
+or a path. Path rules and host rules only choose where an already-decrypted
+request goes. So comparing two policies on one load balancer means two
+listeners, which means two ports. The alternative is a second ALB/NLB pair,
+both on 443.
 
-## Option 1: ACME on the instance
+## What the tests show
 
-A small EC2 instance runs **certbot**, which requests its certificate from
-ACM's ACME endpoint. **NGINX** serves it on port 443, and **Apache** produces
-the page behind it on `127.0.0.1:8080`. The private key is generated on the
-instance and **never leaves it**. ACM still records every certificate in its
-inventory, with a stable ARN across renewals.
+`validate.sh` runs every test against both load balancers from your
+workstation. **Negotiated** is the handshake `openssl s_client` made with the
+listener. **Backend hop** is what NGINX reports for its own connection,
+fetched through the same listener with `curl`.
 
-ACM's ACME support splits the job in two:
+| # | Listener | Client | ALB negotiated | ALB backend hop | NLB negotiated | NLB backend hop |
+|---|---|---|---|---|---|---|
+| 1 | 443 classic | default | X25519 | **X25519MLKEM768** | X25519 | X25519 |
+| 2 | 8443 PQ | default | **X25519MLKEM768** | X25519MLKEM768 | **X25519MLKEM768** | X25519MLKEM768 |
+| 3 | 8443 PQ | X25519 only | X25519 | X25519MLKEM768 | X25519 | X25519MLKEM768 |
+| 4 | 443 classic | ML-KEM only | refused | – | refused | – |
+| 5 | 8443 PQ | TLS 1.2 | TLS 1.2 X25519 | X25519MLKEM768 | TLS 1.2 X25519 | X25519MLKEM768 |
 
-* **The administrator (`01-acme/`)** creates an **ACME endpoint**,
-  approves the domain once with a **domain validation**, and creates an
-  **external account binding (EAB)** tied to an IAM role.
-* **The server (`02-server/`)** runs an ordinary ACME client
-  (certbot) against the endpoint's directory URL, the same way it would talk to
-  Let's Encrypt.
+What to take from it:
 
-That split is what makes short lifetimes livable in a company: approving a
-name is a one-time administrator decision made in AWS, while issuance and
-every renewal after it are automatic on the server, with no challenge to
-answer and no person in the loop.
+* **Test 2:** the post-quantum listener gives a modern client a hybrid
+  ML-KEM key exchange, with no change on the client side.
+* **Tests 3 and 5:** the post-quantum policy is backward compatible. A
+  client that doesn't offer ML-KEM, or only speaks TLS 1.2, still connects
+  with a classical exchange. Switching a listener is safe for old clients.
+* **Test 4:** the classic listener has no ML-KEM at all. A client that
+  insists on it gets no handshake.
+* **The connection to the target differs between ALB and NLB.** The ALB
+  reached the backend with **X25519MLKEM768 from both listeners**, including
+  the classic one. The NLB **follows the listener**: X25519 behind 443 and
+  ML-KEM behind 8443. AWS's documentation maps each listener policy to a
+  backend policy but doesn't spell this out. It is what this lab observed
+  in us-east-1 in December 2026.
 
-The steps, in order:
+## The demo pages
 
-1. **Endpoint.** `awscc_certificatemanager_acme_endpoint` creates a managed ACME
-   server with `PRE_APPROVED` authorization and gives back a directory URL like
-   `https://acm-acme-enroll.us-east-1.api.aws/<id>/directory`.
-2. **Domain validation.** `awscc_certificatemanager_acme_domain_validation`
-   approves exactly `acme-lab.mikes-cloud-solutions.com` (no apex, no other
-   subdomains, no wildcards). Because the hosted zone ID is given, ACM writes
-   the validation CNAME into Route 53 itself. It turns `VALID` in about a
-   minute.
-3. **Binding.** `awscc_certificatemanager_acme_external_account_binding`
-   produces a key ID and MAC key. ACM assumes the binding's **issuer role**
-   whenever certbot issues or revokes, and that role may only request
-   certificates for the one demo name (`acm:DomainNames` condition).
-4. **Server.** At boot the instance reads the EAB key ID and MAC key from ACM
-   with its own instance role. They never appear in user data, Terraform state
-   or outputs. certbot uses them **once** to register its ACME account.
-5. **Issue.** certbot sends an order and a CSR. The domain is already
-   approved, so there is **no HTTP-01 or DNS-01 challenge**: port 80 stays
-   closed and certbot never touches DNS. ACM issues within about two minutes.
-6. **Serve.** NGINX starts on 443 with the certificate and proxies to Apache.
-   A certbot deploy hook reloads NGINX after every issuance and renewal.
-7. **Renew.** Ubuntu's `certbot.timer` renews the certificate when it has 30
-   days left, so a 45-day certificate is replaced about every two weeks.
-   `renew.sh` forces one renewal to show it happening live.
+Each of the four URLs serves a page built for presenting. It names the
+load balancer and listener in large type, shows the listener's policy, and
+draws the request's path:
 
-### What the certificate looks like
-
-| | |
-|---|---|
-| Issuer | Amazon (`Amazon ECDSA 256 S…`), Amazon Trust Services chain |
-| Key | ECDSA P-256, generated by certbot on the instance |
-| Validity | **45 days**, already shorter than the 2029 limit (renewed by certbot, not by ACM) |
-| In ACM | Listed with `CertificateKeyPairOrigin = ACME` |
-| ARN | Stays the same when the same ACME account renews the same names |
-
-### Limits to know
-
-* ACME certificates **cannot** be attached to ELB, CloudFront or API Gateway;
-  AWS never holds the key. Use a normal ACM certificate for those (options 2
-  and 3).
-* `ExportCertificate`, `RenewCertificate` and `RevokeCertificate` do not apply.
-  Revocation goes through the ACME endpoint (`certbot revoke`).
-* ACM will not **delete** an ACME certificate before it expires. It removes it
-  by itself one year after expiry.
-* `hashicorp/aws` has no ACME resources yet, so `01-acme/` uses the `awscc`
-  provider for the three ACME resources.
-
-## Options 2 and 3: behind a load balancer
-
-`03-lb/` builds its own VPC with an **ALB** and an **NLB**. Both end TLS
-with a regular DNS-validated ACM certificate and forward to three private
-NGINX backends:
-
-* **The plain backend** speaks plain HTTP (option 2).
-* **The ten-year backend** serves a ten-year self-signed certificate
-  (option 3). This is the pattern to copy.
-* **The broken backend** serves a self-signed certificate that is **expired
-  and names the wrong host**. It is not an option; it exists to prove that
-  nobody checks.
-
-### The load balancers do not check the target's certificate
-
-With option 3, the load balancer opens a TLS connection to the instance and
-encrypts the hop inside the VPC, but **it does not validate the certificate it
-gets back**: not the issuer, not the name, not the dates. That is documented
-for both the ALB and the NLB, and this lab proves it. The broken backend's
-certificate:
-
-* is self-signed, so no client trusts its issuer;
-* is named `nobody-checks-this.invalid`, so it matches no lab host name;
-* expired on 1 January 2025.
-
-Both load balancers report the target healthy and serve its page. That is the
-useful part for the 47-day era: the certificate behind a load balancer only
-has to exist, so it can be a ten-year self-signed one and never needs
-renewing. What it buys is encryption on the last hop, not proof of who is on
-the other end; the security groups do that job.
-
-**The ten-year backend is the pattern to copy.** It serves the same kind of
-self-signed certificate, but named `tls-backend.internal` and valid for ten
-years, so it encrypts the hop without tripping scanners, auditors or anyone
-debugging with `curl`, and nothing has to renew it for a decade. The broken
-backend exists only to prove the point.
-
-The variable `backend_cert_mode` in `03-lb/main.tf` switches the broken
-backend between its broken certificate and a sane one (the ten-year backend
-always has the ten-year certificate):
-
-| `backend_cert_mode` | Broken backend's certificate |
-|---|---|
-| `expired` (default) | `CN=nobody-checks-this.invalid`, valid 2024-01-01 to 2025-01-01 |
-| `valid10y` | `CN=tls-backend.internal`, valid for ten years from the day before boot |
-
-```bash
-source lab.env      # sets TF_VAR_zone_name for Terraform
-terraform -chdir=03-lb apply -var backend_cert_mode=valid10y
+```
+Your browser ──hop 1──▶ ALB or NLB ──hop 2──▶ This server (NGINX)
 ```
 
-Changing it rebuilds the broken backend with the other certificate. (OpenSSL 3.0 on
-Ubuntu 24.04 cannot backdate a certificate with `openssl req -x509`, so user
-data signs it with `openssl ca -selfsign -startdate … -enddate …`.)
+* **Hop 1** is your browser's handshake with the load balancer. The load
+  balancer ends that TLS, so the server never sees it. The page shows what
+  the listener's policy gives a modern browser: `X25519` on 443,
+  `X25519MLKEM768` on 8443. Confirm it in the browser: in Chrome or Edge,
+  open DevTools, then **Privacy and security** (formerly **Security**).
+* **Hop 2** is the load balancer's own TLS connection to the server, and it
+  is **measured**: NGINX reports the key exchange of the connection it is
+  on.
 
-### Paths through the lab
+Amber means classical, green means post-quantum. One line under the
+picture says what you are looking at:
 
-| URL | Load balancer | Target group | Backend | Backend sees |
-|---|---|---|---|---|
-| `https://alb-lab.<zone>/http/` | ALB, HTTPS:443 | HTTP:80 | plain (option 2) | `http`, ALB address, `X-Forwarded-For` set |
-| `https://alb-lab.<zone>/tls10y/` | ALB, HTTPS:443 | HTTPS:443 | ten-year (option 3) | `https`, ALB address, `X-Forwarded-For` set |
-| `https://alb-lab.<zone>/tls/` | ALB, HTTPS:443 | HTTPS:443 | broken (test) | `https`, ALB address, `X-Forwarded-For` set |
-| `https://nlb-lab.<zone>/` | NLB, TLS:443 | TCP:80 | plain (option 2) | `http`, **real client IP**, no `X-Forwarded-For` |
-| `https://nlb-lab.<zone>:9443/` | NLB, TLS:9443 | TLS:443 | ten-year (option 3) | `https`, **real client IP**, no `X-Forwarded-For` |
-| `https://nlb-lab.<zone>:8443/` | NLB, TLS:8443 | TLS:443 | broken (test) | `https`, **real client IP**, no `X-Forwarded-For` |
+| URL | Hop 1 | Hop 2 | The page says |
+|---|---|---|---|
+| `https://pq-alb.<zone>/` | X25519 | **X25519MLKEM768** | Classical from your browser, post-quantum to the server |
+| `https://pq-alb.<zone>:8443/` | X25519MLKEM768 | X25519MLKEM768 | Post-quantum on both hops |
+| `https://pq-nlb.<zone>/` | X25519 | X25519 | Classical on both hops |
+| `https://pq-nlb.<zone>:8443/` | X25519MLKEM768 | X25519MLKEM768 | Post-quantum on both hops |
 
-* The ALB routes by path prefix and answers anything else with a fixed 404. It
-  speaks HTTP, so it adds `X-Forwarded-For` and `X-Forwarded-Proto`, and the
-  backend sees the ALB's own private address as the client.
-* The NLB passes bytes, not HTTP, so it adds no headers. Its targets are
-  registered by instance ID, which keeps the client's own IP as the source
-  address, so NGINX sees the real client directly.
-* All three backends serve the same diagnostic page at any path: which
-  backend answered, the scheme and TLS version it received, the request path,
-  the client address NGINX saw, the forwarded headers, and (the broken and
-  ten-year backends) the certificate it serves. NGINX fills the page in per request with
-  `sub_filter`; there is no Apache or application server on these backends. Like
-  the option 1 page, it follows the browser's light or dark setting.
-* The backends sit in **private subnets with no public IP**. The load
-  balancers are the only way in, and a NAT gateway is the only way out (apt
-  and SSM). On top of that, their security group admits ports 80 and 443 only
-  from the ALB's and the NLB's security groups. The NLB's security group is
-  attached when it is created, which is the only time an NLB can get one.
-* That is the contrast with option 1: `acme-web` has to be public, because
-  browsers connect to it directly and it presents the public certificate
-  itself. Behind a load balancer the instances never face a client, so they
-  need neither a public address nor a public certificate. The lab runs one
-  NAT gateway to keep the cost down; production would run one per
-  Availability Zone.
-* The load balancer certificate is a regular **DNS-validated ACM
-  certificate** covering `alb-lab` and `nlb-lab`. It cannot be an ACME
-  certificate from option 1: AWS never holds an ACME certificate's private key,
-  so those cannot be attached to ELB.
+<table>
+  <tr>
+    <td><img alt="ALB port 443 page: classic listener, hop 1 X25519 in amber, hop 2 X25519MLKEM768 in green" src="images/demo-alb-443.png"></td>
+    <td><img alt="ALB port 8443 page: post-quantum listener, both hops X25519MLKEM768 in green" src="images/demo-alb-8443.png"></td>
+  </tr>
+  <tr>
+    <td><img alt="NLB port 443 page: classic listener, both hops X25519 in amber" src="images/demo-nlb-443.png"></td>
+    <td><img alt="NLB port 8443 page: post-quantum listener, both hops X25519MLKEM768 in green" src="images/demo-nlb-8443.png"></td>
+  </tr>
+</table>
+
+A suggested order for a demo is NLB 443, then NLB 8443: the same load
+balancer turns from amber to green by changing only the listener policy.
+Then ALB 443, which is the surprise, then `./logs.sh` to show AWS's own
+record of each handshake.
 
 ## Prerequisites
 
@@ -249,19 +148,23 @@ data signs it with `openssl ca -selfsign -startdate … -enddate …`.)
 * A **public Route 53 hosted zone** for your domain, delegated from the
   registrar. This lab uses `mikes-cloud-solutions.com`; set `ZONE_NAME` in
   `lab.env` (the only place it lives) to use your own. The host labels
-  (`acme-lab`, `alb-lab`, `nlb-lab`) are Terraform variables with defaults.
+  (`pq-alb`, `pq-nlb`) are Terraform variables with defaults.
 * [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
 * [Terraform](https://developer.hashicorp.com/terraform/install)
-* `jq`, `openssl`, `curl` and `dig` in PATH
+* **OpenSSL 3.5 or newer** on your workstation, and a `curl` linked against
+  it (Ubuntu 26.04 has both). Older OpenSSL doesn't know ML-KEM, so every
+  connection would look classical.
+* `jq` and `dig` in PATH
 
-`check_env.sh` checks all of these, and confirms that public DNS for the zone
-points at the Route 53 name servers.
+`check_env.sh` checks all of these, including `openssl version` and ML-KEM
+support. It also confirms that public DNS for the zone points at the
+Route 53 name servers.
 
 ## Download
 
 ```bash
-git clone https://github.com/mamonaco1973/aws-acme.git
-cd aws-acme
+git clone https://github.com/mamonaco1973/aws-post-quantum-tls-lab.git
+cd aws-post-quantum-tls-lab
 ```
 
 ## Deploy
@@ -271,26 +174,23 @@ cd aws-acme
 ```
 
 `apply.sh`:
-1. `check_env.sh`: tools, AWS credentials, hosted zone and delegation.
-2. `terraform apply` in `01-acme/`: endpoint, domain validation, issuer role
-   and EAB. Waits until the domain validation is `VALID`.
-3. `terraform apply` in `02-server/`: VPC, security group (443 only), EC2
-   instance, Elastic IP and the `acme-lab` A record.
-4. Waits, through SSM Run Command, for the instance to finish its user data:
-   packages, certificate, NGINX.
-5. `terraform apply` in `03-lb/`: a second VPC with public and private
-   subnets and a NAT gateway, the ACM certificate and its DNS validation, the three backends, the ALB, the NLB
-   and the `alb-lab` and `nlb-lab` alias records.
-6. Waits, the same way, for all three backends to finish their user data, then for
-   all six target groups to report their target healthy.
-7. `validate.sh`.
+1. `check_env.sh`: tools, OpenSSL 3.5, AWS credentials, hosted zone and
+   delegation.
+2. `terraform apply` in `01-lb/`: VPC with public and private subnets and a
+   NAT gateway, the ACM certificate and its DNS validation, the S3 log
+   bucket, the backend, the ALB, the NLB, their listeners and the `pq-alb`
+   and `pq-nlb` alias records.
+3. Waits, through SSM Run Command, for the backend to finish its user data
+   and start NGINX.
+4. Waits for all four target groups to report the backend healthy.
+5. `validate.sh`.
 
-Total time is about 11 minutes: the ACME endpoint and server take about 4,
-the load balancers and backends about 7.
-The ALB and NLB take about two and a half minutes each to create (in
-parallel), and the target groups another minute or two to see their targets
-healthy. ACM validates the load balancer certificate within seconds of its
-DNS records appearing.
+Terraform takes about 4 minutes, most of it the ALB and NLB (about two and a
+half minutes each, in parallel). Before testing, `validate.sh` then waits
+until every node of both load balancers completes clean handshakes on both
+TLS listeners. A **new NLB's TLS listeners can take about 10 minutes to
+reach every node** (see the notes below), so the first validation can sit at
+that step for a while.
 
 ## Validate
 
@@ -299,145 +199,92 @@ DNS records appearing.
 ```
 
 ```
-============================================================================
-ACM ACME Lab - Validation Output
-============================================================================
+============================================================
+Post-Quantum TLS Lab - Validation Output
+============================================================
 
-NOTE: Site URL:          https://acme-lab.mikes-cloud-solutions.com
-NOTE: Response:          Served by Apache through NGINX
-NOTE: Issuer:            C=US, O=Amazon, CN=Amazon ECDSA 256 S13
-NOTE: Serial:            435BFD7E229C2D0A79240C00C8AEB6B7
-NOTE: Not after:         Jan  2 15:23:34 2027 GMT
-NOTE: ACM certificate:   arn:aws:acm:us-east-1:<account>:certificate/<id>
-NOTE: Key pair origin:   ACME
+NOTE: Classic (443):   ELBSecurityPolicy-TLS13-1-2-2021-06
+NOTE: PQ (8443):       ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09
+NOTE: Local OpenSSL:   3.5.5
+
+NOTE: Waiting for every load balancer node to complete TLS handshakes.
+
+#   Listener  Client       Negotiated              Backend hop             Check
+--  --------  -----------  ----------------------  ----------------------  -----
+1   ALB 443   default      TLSv1.3 X25519          TLSv1.3 X25519MLKEM768  PASS
+2   ALB 8443  default      TLSv1.3 X25519MLKEM768  TLSv1.3 X25519MLKEM768  PASS
+3   ALB 8443  X25519 only  TLSv1.3 X25519          TLSv1.3 X25519MLKEM768  PASS
+4   ALB 443   ML-KEM only  refused                 -                       PASS
+5   ALB 8443  TLS 1.2      TLSv1.2 X25519          TLSv1.3 X25519MLKEM768  PASS
+1   NLB 443   default      TLSv1.3 X25519          TLSv1.3 X25519          PASS
+2   NLB 8443  default      TLSv1.3 X25519MLKEM768  TLSv1.3 X25519MLKEM768  PASS
+3   NLB 8443  X25519 only  TLSv1.3 X25519          TLSv1.3 X25519MLKEM768  PASS
+4   NLB 443   ML-KEM only  refused                 -                       PASS
+5   NLB 8443  TLS 1.2      TLSv1.2 X25519          TLSv1.3 X25519MLKEM768  PASS
+
+NOTE: Demo pages (hop 1 browser -> LB, hop 2 LB -> server):
+NOTE:   https://pq-alb.mikes-cloud-solutions.com/       ALB, classic listener
+NOTE:   https://pq-alb.mikes-cloud-solutions.com:8443/  ALB, post-quantum listener
+NOTE:   https://pq-nlb.mikes-cloud-solutions.com/       NLB, classic listener
+NOTE:   https://pq-nlb.mikes-cloud-solutions.com:8443/  NLB, post-quantum listener
+NOTE: AWS's own record of each handshake: ./logs.sh (logs land every ~5 minutes).
+
+NOTE: All tests passed.
 ```
 
-The page itself shows what Apache received from NGINX: Apache sees the client
-as `127.0.0.1`, while `X-Real-IP`, `X-Forwarded-Proto`, the TLS protocol and
-the cipher come from NGINX. It also shows the names, issuer, serial and dates
-of the certificate NGINX is serving.
-
-Check the certificate yourself from anywhere:
+The checks connect to the load balancers' own AWS names and send the lab
+name as SNI. That way a fresh alias record that hasn't reached your
+resolver yet can't fail them. You can repeat any test by hand:
 
 ```bash
-host=acme-lab.mikes-cloud-solutions.com
-openssl s_client -connect "$host:443" -servername "$host" </dev/null 2>/dev/null |
-  openssl x509 -noout -issuer -serial -enddate
+# Post-quantum listener: look for "Negotiated TLS1.3 group: X25519MLKEM768"
+openssl s_client -connect pq-alb.<zone>:8443 -servername pq-alb.<zone> </dev/null
+
+# Classic listener: OpenSSL prints a classical TLS 1.3 group as
+# "Peer Temp Key: X25519, 253 bits" instead
+openssl s_client -connect pq-alb.<zone>:443 -servername pq-alb.<zone> </dev/null
+
+# Force a classical client against the post-quantum listener
+openssl s_client -connect pq-alb.<zone>:8443 -servername pq-alb.<zone> -groups X25519 </dev/null
 ```
 
-The script then checks the six load balancer paths. Every one has to return
-200 and come from the expected backend, or the script fails:
+### In a browser
 
-```
-============================================================================
-ALB - ACM certificate on the load balancer
-============================================================================
+See [The demo pages](#the-demo-pages) below.
 
-ALB /http/    -> HTTP:80 -> plain backend (option 2)
-NOTE: URL:               https://alb-lab.mikes-cloud-solutions.com/http/
-NOTE: HTTP status:       200
-NOTE: Backend:           plain
-NOTE: Scheme at backend: http
-NOTE: Front cert issuer: C=US, O=Amazon, CN=Amazon RSA 2048 S19
-NOTE: NGINX saw client:  10.0.1.117
-NOTE: X-Forwarded-For:   203.0.113.10
-
-ALB /tls/     -> HTTPS:443 -> broken backend (test)
-NOTE: URL:               https://alb-lab.mikes-cloud-solutions.com/tls/
-NOTE: HTTP status:       200
-NOTE: Backend:           self-signed
-NOTE: Scheme at backend: https
-NOTE: Front cert issuer: C=US, O=Amazon, CN=Amazon RSA 2048 S19
-NOTE: NGINX saw client:  10.0.1.52
-NOTE: X-Forwarded-For:   203.0.113.10
-NOTE: Backend cert:      CN = nobody-checks-this.invalid
-NOTE: Backend not after: Jan  1 00:00:00 2025 GMT
-NOTE: Backend cert is EXPIRED and wrong-name; the load balancer accepted it anyway.
-
-ALB /tls10y/  -> HTTPS:443 -> ten-year backend (option 3)
-NOTE: URL:               https://alb-lab.mikes-cloud-solutions.com/tls10y/
-NOTE: HTTP status:       200
-NOTE: Backend:           self-signed-10y
-NOTE: Scheme at backend: https
-NOTE: Front cert issuer: C=US, O=Amazon, CN=Amazon RSA 2048 S19
-NOTE: NGINX saw client:  10.0.1.117
-NOTE: X-Forwarded-For:   203.0.113.10
-NOTE: Backend cert:      CN = tls-backend.internal
-NOTE: Backend not after: Nov 22 00:19:44 2036 GMT
-NOTE: Backend cert is self-signed and in date; nothing has to renew it for years.
-
-============================================================================
-NLB - ACM certificate on the load balancer
-============================================================================
-
-NLB :443      -> TCP:80 -> plain backend (option 2)
-NOTE: URL:               https://nlb-lab.mikes-cloud-solutions.com/
-NOTE: HTTP status:       200
-NOTE: Backend:           plain
-NOTE: Scheme at backend: http
-NOTE: Front cert issuer: C=US, O=Amazon, CN=Amazon RSA 2048 S19
-NOTE: NGINX saw client:  203.0.113.10
-NOTE: X-Forwarded-For:   (not set)
-
-NLB :8443     -> TLS:443 -> broken backend (test)
-NOTE: URL:               https://nlb-lab.mikes-cloud-solutions.com:8443/
-NOTE: HTTP status:       200
-NOTE: Backend:           self-signed
-NOTE: Scheme at backend: https
-NOTE: Front cert issuer: C=US, O=Amazon, CN=Amazon RSA 2048 S19
-NOTE: NGINX saw client:  203.0.113.10
-NOTE: X-Forwarded-For:   (not set)
-NOTE: Backend cert:      CN = nobody-checks-this.invalid
-NOTE: Backend not after: Jan  1 00:00:00 2025 GMT
-NOTE: Backend cert is EXPIRED and wrong-name; the load balancer accepted it anyway.
-
-NLB :9443     -> TLS:443 -> ten-year backend (option 3)
-NOTE: URL:               https://nlb-lab.mikes-cloud-solutions.com:9443/
-NOTE: HTTP status:       200
-NOTE: Backend:           self-signed-10y
-NOTE: Scheme at backend: https
-NOTE: Front cert issuer: C=US, O=Amazon, CN=Amazon RSA 2048 S19
-NOTE: NGINX saw client:  203.0.113.10
-NOTE: X-Forwarded-For:   (not set)
-NOTE: Backend cert:      CN = tls-backend.internal
-NOTE: Backend not after: Nov 22 00:19:44 2036 GMT
-NOTE: Backend cert is self-signed and in date; nothing has to renew it for years.
-```
-
-The front certificate (issued by Amazon for `alb-lab` and `nlb-lab`) is the
-only one the client checks. The broken backend's certificate is wrong three ways and
-both load balancers serve its page regardless; the ten-year backend's is the sane
-ten-year version.
-
-## Renew live
+## Logs: AWS's own record
 
 ```bash
-./renew.sh
+./logs.sh        # last 20 handshakes per load balancer
+./logs.sh -v     # plus one raw line of each log
 ```
 
-This is what the 47-day world looks like when it works: a renewal nobody
-notices. The script forces one `certbot renew` on the instance through SSM,
-then shows the rotation while the site keeps serving:
+The ALB's **connection logs** (not its access logs, which have no
+key-exchange field) and the NLB's **access logs** both record
+`tls_keyexchange` for every client handshake. Both are delivered to
+`s3://pq-tls-logs-<account-id>/` in files about every 5 minutes:
 
 ```
-NOTE: Serial before:   4170AEF27C762ECBC4EBDFA4A03F8BC6
-NOTE: ACM ARN before:  arn:aws:acm:us-east-1:<account>:certificate/eb755a0c-…
+ALB connection logs (s3://pq-tls-logs-123456789012/alb/)
 
-NOTE: Forcing certbot renewal on i-0….
-NOTE: certbot renewal succeeded.
+Time                         Client           Port  Protocol Key exchange
+2026-12-08T00:06:10.341282Z  203.0.113.10     443   TLSv1.3  x25519
+2026-12-08T00:06:10.483568Z  203.0.113.10     8443  TLSv1.3  X25519MLKEM768
+2026-12-08T00:07:46.626244Z  198.51.100.27    443   TLSv1.2  -
+2026-12-08T00:07:46.698903Z  198.51.100.27    443   TLSv1.1  -
 
-NOTE: Serial after:    41DDF278F43C112E9A1D9E4D1F0519C4
-NOTE: ACM ARN after:   arn:aws:acm:us-east-1:<account>:certificate/eb755a0c-…
+NLB access logs (s3://pq-tls-logs-123456789012/nlb/)
 
-NOTE: NGINX is serving the renewed certificate.
-NOTE: ACM kept the same certificate ARN across the renewal.
-NOTE: The page still loads: Served by Apache through NGINX.
+Time                         Client           Port  Protocol Key exchange
+2026-12-08T00:05:46          203.0.113.10     443   tlsv13   x25519
+2026-12-08T00:05:47          203.0.113.10     8443  tlsv13   X25519MLKEM768
 ```
 
-Without `renew.sh`, Ubuntu's `certbot.timer` renews the 45-day certificate
-automatically when it has 30 days left. No EAB is needed for renewals: certbot
-reuses the ACME account it registered, which keeps working after the 1-day EAB
-expires.
+A `-` means the handshake didn't finish. Internet scanners find the
+listeners within minutes and probe them with old TLS versions; the client
+column tells your own tests apart. In production, these fields are how you measure
+how much of your traffic is already post-quantum before you move more
+listeners over.
 
 ## Teardown
 
@@ -445,72 +292,79 @@ expires.
 ./destroy.sh
 ```
 
-1. Revokes the certificate through the ACME endpoint (`certbot revoke`, via
-   SSM), since its private key is about to be destroyed.
-2. Destroys `03-lb/` (its ACM certificate and validation records are
-   Terraform's own), then `02-server/`, then `01-acme/`. Deleting the endpoint
-   also deletes its domain validation, and ACM removes the validation CNAME.
-3. Tries to delete the lab's certificates from ACM. ACM refuses for ACME
-   certificates that have not expired. They stay listed as `REVOKED` and are
-   removed automatically a year after expiry.
-4. Deletes any validation CNAME ACM left under `acme-lab`.
-
-The hosted zone and its other records are never touched.
+Terraform owns everything in the lab: the load balancers, the backend, the
+VPC, the ACM certificate and its validation records, and the log bucket
+(`force_destroy` empties it). The hosted zone and its other records
+are never touched.
 
 ## Cost
 
-* **ACM:** ACME certificates are billed **per domain name at issuance**, with
-  volume tiers. Every `apply.sh` and every `renew.sh` is one issuance for one
-  name. See [ACM pricing](https://aws.amazon.com/certificate-manager/pricing/).
-* **EC2:** one `t3.micro`, an 8 GiB gp3 volume and an Elastic IP while the lab
-  is up.
-* **Load balancers and backends, per hour while they are up:** an ALB and an NLB (about $0.0225 an
-  hour each plus a small capacity-unit charge), a NAT gateway ($0.045 an hour
-  plus $0.045 per GB through it), three more `t3.micro` instances (about
-  $0.0104 an hour each) with 8 GiB volumes, and public IPv4 addresses for the
-  load balancer nodes and the NAT gateway ($0.005 an hour each). Roughly
-  $0.15 an hour in us-east-1; the NAT gateway is the biggest single line. The
-  load balancer's ACM certificate is free.
-* **Route 53:** the hosted zone you already have, plus queries.
+Per hour while the lab is up, in us-east-1:
+
+* an ALB and an NLB (about $0.0225 an hour each, plus a small capacity-unit
+  charge)
+* a NAT gateway ($0.045 an hour plus $0.045 per GB through it)
+* one `t3.micro` (about $0.0104 an hour) with an 8 GiB volume
+* public IPv4 addresses for the load balancer nodes and the NAT gateway
+  ($0.005 an hour each)
+
+That is roughly **$0.13 an hour**; the NAT gateway is the biggest single
+line. The post-quantum policies cost nothing extra. The ACM certificate is
+free, and the S3 logs are a few kilobytes that expire after 7 days.
 
 ## Files
 
 | Path | Purpose |
 |------|---------|
-| `01-acme/acme.tf` | ACME endpoint, domain validation, EAB (`awscc`) |
-| `01-acme/role.tf` | Issuer role ACM assumes, limited to the demo name |
-| `02-server/network.tf` | VPC, public subnet, security group (443 only) |
-| `02-server/role.tf` | Instance role: SSM + read this one EAB |
-| `02-server/server.tf` | Ubuntu 24.04 instance, Elastic IP, A record |
-| `02-server/scripts/userdata.sh.tpl` | Apache, certbot, deploy hook, NGINX |
-| `03-lb/main.tf` | Inputs, including `backend_cert_mode` |
-| `03-lb/network.tf` | Second VPC, public and private subnets, NAT gateway, ALB/NLB/backend security groups |
-| `03-lb/cert.tf` | DNS-validated ACM certificate for `alb-lab` and `nlb-lab` |
-| `03-lb/backends.tf` | Backend role (SSM only) and the three private Ubuntu 24.04 backends |
-| `03-lb/alb.tf` | ALB, HTTPS listener, `/http/`, `/tls/` and `/tls10y/` rules, alias record |
-| `03-lb/nlb.tf` | NLB, TLS:443, TLS:8443 and TLS:9443 listeners, alias record, outputs |
-| `03-lb/scripts/backend.sh.tpl` | NGINX, diagnostic page, self-signed certificate |
+| `01-lb/main.tf` | Providers and inputs, including `classic_policy` and `pq_policy` |
+| `01-lb/network.tf` | VPC, public and private subnets, NAT gateway, ALB/NLB/backend security groups |
+| `01-lb/cert.tf` | DNS-validated ACM certificate for `pq-alb` and `pq-nlb` |
+| `01-lb/backend.tf` | Backend role (SSM only) and the private Ubuntu 26.04 backend |
+| `01-lb/alb.tf` | ALB with connection logs, 443 and 8443 listeners, target groups, alias record |
+| `01-lb/nlb.tf` | NLB with access logs, TLS 443 and 8443 listeners, target groups, alias record |
+| `01-lb/logs.tf` | S3 log bucket and the policy both log services need |
+| `01-lb/outputs.tf` | Names, policies, bucket, target groups |
+| `01-lb/scripts/backend.sh.tpl` | NGINX on 443 and 8443 with ML-KEM groups, the demo page |
 | `lab.env` | The hosted zone name, sourced by the scripts and passed to Terraform |
-| `apply.sh` / `validate.sh` / `renew.sh` / `destroy.sh` | Lab lifecycle |
+| `check_env.sh` | Tools, OpenSSL 3.5 with ML-KEM, AWS login, zone delegation |
+| `apply.sh` / `validate.sh` / `logs.sh` / `destroy.sh` | Lab lifecycle |
 | `make_diagram.py` | Regenerates `architecture-{light,dark}.svg` |
 
 ## Notes from building it
 
-* **certbot comes from apt, not snap.** Ubuntu 24.04's certbot 2.9 already has
-  `--eab-kid`, `--eab-hmac-key` and `--issuance-timeout`, and ships
-  `certbot.timer`. The snap store refused connections during early boot often
-  enough to break the build, so nothing here uses snap. The AWS CLI v2 comes
-  from AWS's own installer.
-* **Allow two minutes to issue.** ACM can take up to 120 seconds to issue, which
-  is longer than many ACME clients wait by default; the lab passes
-  `--issuance-timeout 120`.
-* **The certificate has no subject CN.** The host name is only in the Subject
-  Alternative Name, so the page and `validate.sh` show the SAN instead.
+* **A new NLB's TLS listeners take a while to reach every node.** For about
+  10 minutes after creation, the NLB node in one Availability Zone reset
+  most handshakes on both TLS listeners while the other node was fine. A
+  TCP listener on the same node worked every time, so the network path and
+  the backend were not the problem. The NLB's access log recorded those
+  attempts as `Failed:UnmappedConnectionError`. `validate.sh` waits until
+  every node of each load balancer completes five handshakes in a row
+  before it tests. ALB nodes were ready as soon as the ALB was.
+* **Mixing policies on one load balancer works.** A classic and a
+  post-quantum listener sit side by side on the same ALB and the same NLB,
+  with the same certificate.
+* **OpenSSL names the group in two different ways.** On a hybrid exchange it
+  prints `Negotiated TLS1.3 group: X25519MLKEM768`. On a classical TLS 1.3
+  exchange it prints only `Peer Temp Key: X25519`. `validate.sh` reads both.
+* **NGINX needs nothing special on Ubuntu 26.04.** OpenSSL 3.5 offers the
+  hybrid groups by default. The lab still sets `ssl_ecdh_curve` explicitly
+  so the order is visible, and maps the hybrid code points (`0x11ec`
+  X25519MLKEM768, `0x11eb` SecP256r1MLKEM768, `0x11ed` SecP384r1MLKEM1024) to
+  names in case an NGINX build prints them in hex.
 * **Keep TLS 1.2 on a TLS backend behind an NLB.** NLB HTTPS health checks
-  fail against targets that only speak TLS 1.3. The broken and ten-year backends allow both.
-* **An NLB's security group is a creation-time choice.** One created without a
-  security group can never be given one, and then its targets have to allow
-  the clients' own addresses.
-* **Cross-zone load balancing is on for the NLB.** Each target group has a
-  single instance in one Availability Zone; without cross-zone, the NLB node
-  in the other zone would have no target.
+  fail against targets that only speak TLS 1.3, so the backend allows both.
+* **The ALB logs the key exchange in connection logs, not access logs.**
+  Field 13 of the connection log, `tls_keyexchange`. In the NLB's access log
+  it is field 17. Values look like `x25519` or `X25519MLKEM768`.
+* **Two log writers, two bucket policy statements.** ALB logs come from the
+  Elastic Load Balancing account for the region (or the newer
+  `logdelivery.elasticloadbalancing.amazonaws.com` principal). NLB logs come
+  from `delivery.logs.amazonaws.com`, which also needs `s3:GetBucketAcl`.
+* **Security group rule descriptions reject apostrophes.** A description
+  like "backend's own TLS" fails the AWS pattern check at plan time.
+* **The backend's certificate is self-signed, on purpose.** Neither load
+  balancer checks the certificate a target presents, so the backend makes a
+  ten-year self-signed one at boot and nothing ever has to renew it.
+* **The user data is gzipped.** The bootstrap script carries the whole demo
+  page, which takes it past EC2's 16 KB user data limit; Terraform sends it
+  with `base64gzip()` and cloud-init unpacks it.
