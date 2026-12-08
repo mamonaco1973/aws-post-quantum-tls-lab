@@ -155,12 +155,13 @@ EDGES = {
                  "blue", "", 0, 0, "start", True),
     "e_certn":  (f"M{_r('acm')[4]},{_r('acm')[3]} V{_r('nlb')[1] - 5}",
                  "blue", "", 0, 0, "start", True),
-    # ALB to backend: ML-KEM from both listeners.
-    "e_ab1":   (f"M{_LB_R},315 H1160 V474 H{_BK_L}", "green", "→ :443",
+    # ALB to backend: classical to :443 (the backend allows nothing else
+    # there), ML-KEM to :8443.
+    "e_ab1":   (f"M{_LB_R},315 H1160 V474 H{_BK_L}", "amber", "→ :443",
                 1012, 307, "start", False),
     "e_ab2":   (f"M{_LB_R},360 H1140 V494 H{_BK_L}", "green", "→ :8443",
                 1012, 352, "start", False),
-    # NLB to backend: follows the listener's policy.
+    # NLB to backend: the same, and it also follows the listener's policy.
     "e_nb1":   (f"M{_LB_R},660 H1380 V{_BK_B}", "amber", "→ :443",
                 1012, 652, "start", False),
     "e_nb2":   (f"M{_LB_R},690 H1460 V{_BK_B}", "green", "→ :8443",
@@ -239,8 +240,9 @@ def build_architecture(t):
            f'443 (classic policy, X25519) and 8443 (post-quantum policy, '
            f'X25519MLKEM768), and to an NLB on the same two ports. Both load '
            f'balancers use one ACM certificate and log each handshake key '
-           f'exchange to S3. The ALB reaches the NGINX backend with ML-KEM '
-           f'from both listeners; the NLB follows each listener policy.">', "<defs>"]
+           f'exchange to S3. Both load balancers reach the NGINX backend '
+           f'with X25519 on 443, where it offers only classical groups, and '
+           f'with ML-KEM on 8443.">', "<defs>"]
     # One marker per edge: a shared marker cannot carry per-edge colour.
     for eid, spec in EDGES.items():
         out.append(
@@ -252,11 +254,11 @@ def build_architecture(t):
 
     out.append(_box(AWS_BOX, "AWS · us-east-1 · LBs and NAT public, backend private", t, dashed=True))
     out.append(_legend(t))
-    # The surprise from testing, above the backend.
+    # Why the ALB's :443 hop is classical, above the backend.
     bx, by = _r("backend")[0], _r("backend")[1]
     out.append(f'<text x="{bx}" y="{by - 14}" font-family="{FONT}" '
-               f'font-size="{EDGE_PX}" font-weight="600" fill="{t["green"]}">'
-               f'The ALB uses ML-KEM to its target even from :443</text>')
+               f'font-size="{EDGE_PX}" font-weight="600" fill="{t["text"]}">'
+               f':443 offers classical groups only, :8443 adds ML-KEM</text>')
 
     for eid in EDGES:
         out.append(edge_svg(eid, t))

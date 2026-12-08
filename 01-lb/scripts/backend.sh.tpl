@@ -8,7 +8,8 @@
 #   8443  reached from the post-quantum listeners  (ALB 8443, NLB 8443)
 #
 # Ubuntu 26.04 ships OpenSSL 3.5, so NGINX can negotiate the hybrid
-# ML-KEM groups with the load balancers.
+# ML-KEM groups with the load balancers. Only 8443 offers them: 443 is
+# classical only, so the classic listeners are classical on both hops.
 #
 # The page draws the request's two hops:
 #
@@ -301,9 +302,9 @@ map $lab_hop2 $lab_hop2_tag {
 
 # One line that says what the picture shows.
 map "$lab_lb:$lab_hop1:$lab_hop2" $lab_verdict {
-    "ALB:classic:pq"      '<b class="cl">Classical</b> from your browser, <b class="pq">post-quantum</b> to the server. The ALB uses ML-KEM toward its targets no matter which policy the listener has.';
+    "ALB:classic:classic" '<b class="cl">Classical on both hops.</b> This server offers only classical groups on 443; the ALB would otherwise use ML-KEM toward it.';
     "ALB:pq:pq"           '<b class="pq">Post-quantum on both hops.</b> The PQ policy lets your browser negotiate hybrid ML-KEM, and the ALB uses it toward the server too.';
-    "NLB:classic:classic" '<b class="cl">Classical on both hops.</b> The NLB follows the listener&rsquo;s policy toward its target as well.';
+    "NLB:classic:classic" '<b class="cl">Classical on both hops.</b> This server offers only classical groups on 443, and the NLB follows the listener&rsquo;s policy toward its target as well.';
     "NLB:pq:pq"           '<b class="pq">Post-quantum on both hops.</b> The PQ policy lets your browser negotiate hybrid ML-KEM, and the NLB uses it toward the server too.';
     "~:pq$"               'Hop 2 to this server is <b class="pq">post-quantum</b>.';
     default               'Hop 2 to this server is <b class="cl">classical</b>.';
@@ -321,56 +322,77 @@ log_format lab '$remote_addr [$time_local] $lab_lb:$server_port '
 EOF
 
 # ------------------------------------------------------------------------------
-# NGINX server
+# NGINX servers
 # ------------------------------------------------------------------------------
-# ssl_ecdh_curve lists the hybrid ML-KEM groups first, then the classical
-# ones: a load balancer that offers ML-KEM gets it, one that does not still
-# connects. TLS 1.2 stays on because NLB HTTPS health checks fail against
-# TLS 1.3-only targets.
+# One server per port, because the key exchange groups are the difference:
+#
+#   443   classical groups only. The ALB offers its targets the hybrid
+#         ML-KEM groups whatever the listener's policy, so without this the
+#         ALB's classic listener would be post-quantum on hop 2. Limiting
+#         443 makes both classic listeners classical end to end.
+#   8443  the hybrid ML-KEM groups first, then the classical ones: a load
+#         balancer that offers ML-KEM gets it, one that does not still
+#         connects.
+#
+# Each server has its own listening port, so each gets its own SSL context
+# and its own ssl_ecdh_curve. Everything else is shared in lab-site.conf.
+# TLS 1.2 stays on because NLB HTTPS health checks fail against TLS
+# 1.3-only targets.
 # ------------------------------------------------------------------------------
 
-cat > /etc/nginx/sites-available/lab <<EOF
+mkdir -p /etc/nginx/snippets
+cat > /etc/nginx/snippets/lab-site.conf <<EOF
+ssl_certificate     $${CERT_DIR}/backend.crt;
+ssl_certificate_key $${CERT_DIR}/backend.key;
+ssl_protocols       TLSv1.2 TLSv1.3;
+
+access_log /var/log/nginx/lab.log lab;
+root       /var/www/lab;
+
+location = /health {
+    default_type text/plain;
+    return 200 "ok\n";
+}
+
+location / {
+    default_type text/html;
+    try_files    /index.html =404;
+    add_header   Cache-Control "no-store" always;
+
+    sub_filter_once off;
+    sub_filter '@LB@'           '\$lab_lb';
+    sub_filter '@LB_NAME@'      '\$lab_lb_name';
+    sub_filter '@PORT@'         '\$server_port';
+    sub_filter '@POLICY@'       '\$lab_policy';
+    sub_filter '@KIND_TITLE@'   '\$lab_kind_title';
+    sub_filter '@HOP1@'         '\$lab_hop1';
+    sub_filter '@HOP1_KX@'      '\$lab_hop1_kx';
+    sub_filter '@HOP1_TAG@'     '\$lab_hop1_tag';
+    sub_filter '@HOP2@'         '\$lab_hop2';
+    sub_filter '@HOP2_TAG@'     '\$lab_hop2_tag';
+    sub_filter '@KX_GROUP@'     '\$lab_kx_group';
+    sub_filter '@VERDICT@'      '\$lab_verdict';
+    sub_filter '@TLS_PROTOCOL@' '\$ssl_protocol';
+    sub_filter '@TLS_CIPHER@'   '\$ssl_cipher';
+    sub_filter '@PEER_GROUPS@'  '\$ssl_curves';
+    sub_filter '@CLIENT@'       '\$lab_client';
+    sub_filter '@TIME@'         '\$time_iso8601';
+}
+EOF
+
+cat > /etc/nginx/sites-available/lab <<'EOF'
+# Classic listeners: classical groups only.
 server {
-    listen 443  ssl default_server;
+    listen 443 ssl default_server;
+    ssl_ecdh_curve X25519:prime256v1:secp384r1;
+    include snippets/lab-site.conf;
+}
+
+# Post-quantum listeners: hybrid ML-KEM first, classical as a fallback.
+server {
     listen 8443 ssl default_server;
-
-    ssl_certificate     $${CERT_DIR}/backend.crt;
-    ssl_certificate_key $${CERT_DIR}/backend.key;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ecdh_curve      X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:prime256v1:secp384r1;
-
-    access_log /var/log/nginx/lab.log lab;
-    root       /var/www/lab;
-
-    location = /health {
-        default_type text/plain;
-        return 200 "ok\n";
-    }
-
-    location / {
-        default_type text/html;
-        try_files    /index.html =404;
-        add_header   Cache-Control "no-store" always;
-
-        sub_filter_once off;
-        sub_filter '@LB@'           '\$lab_lb';
-        sub_filter '@LB_NAME@'      '\$lab_lb_name';
-        sub_filter '@PORT@'         '\$server_port';
-        sub_filter '@POLICY@'       '\$lab_policy';
-        sub_filter '@KIND_TITLE@'   '\$lab_kind_title';
-        sub_filter '@HOP1@'         '\$lab_hop1';
-        sub_filter '@HOP1_KX@'      '\$lab_hop1_kx';
-        sub_filter '@HOP1_TAG@'     '\$lab_hop1_tag';
-        sub_filter '@HOP2@'         '\$lab_hop2';
-        sub_filter '@HOP2_TAG@'     '\$lab_hop2_tag';
-        sub_filter '@KX_GROUP@'     '\$lab_kx_group';
-        sub_filter '@VERDICT@'      '\$lab_verdict';
-        sub_filter '@TLS_PROTOCOL@' '\$ssl_protocol';
-        sub_filter '@TLS_CIPHER@'   '\$ssl_cipher';
-        sub_filter '@PEER_GROUPS@'  '\$ssl_curves';
-        sub_filter '@CLIENT@'       '\$lab_client';
-        sub_filter '@TIME@'         '\$time_iso8601';
-    }
+    ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:prime256v1:secp384r1;
+    include snippets/lab-site.conf;
 }
 EOF
 ln -sf /etc/nginx/sites-available/lab /etc/nginx/sites-enabled/lab

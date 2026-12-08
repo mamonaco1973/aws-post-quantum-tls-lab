@@ -18,8 +18,11 @@
 #   4  443   ML-KEM only        the classic listener refuses the handshake
 #   5  8443  TLS 1.2            hybrid key exchange is TLS 1.3 only
 #
-# The backend's page also has to name the load balancer and port the test
-# went through, so the demo page can be trusted on camera.
+# The backend hop has to match the port, whatever the client offered:
+# classical behind 443 (the backend offers only classical groups there),
+# hybrid ML-KEM behind 8443. The backend's page also has to name the load
+# balancer and port the test went through, so the demo page can be trusted
+# on camera.
 #
 # Checks use the load balancers' AWS names with the lab name as SNI, so a
 # fresh alias record that has not reached the local resolver cannot fail
@@ -206,8 +209,15 @@ run_test() {
     hop=${hop%%|*}
   fi
 
+  # Hop 2 depends only on the backend port: 443 classical, 8443 ML-KEM.
+  local hop_expect=classic
+  [[ "${port}" == "8443" ]] && hop_expect=pq
+
   if ! check "${result}" "${expect}"; then
     status="FAIL (want ${expect})"
+    failed=$((failed + 1))
+  elif [[ "${hop}" != "-" ]] && ! check "${hop}" "${hop_expect}"; then
+    status="FAIL (hop 2 want ${hop_expect})"
     failed=$((failed + 1))
   elif [[ "${hop}" != "-" && "${via}" != "${lb} :${port}" ]]; then
     status="FAIL (page says ${via:-nothing})"

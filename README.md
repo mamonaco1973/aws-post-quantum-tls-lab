@@ -25,8 +25,10 @@ This lab puts the two side by side on **one ALB and one NLB**:
 * **Port 8443** uses a post-quantum policy
   (`ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`).
 
-Behind both sits one NGINX backend on Ubuntu 26.04 with OpenSSL 3.5. Every
-URL serves a demo page that draws the request's two hops, browser to load
+Behind both sits one NGINX backend on Ubuntu 26.04 with OpenSSL 3.5. It
+offers only classical groups on 443 and adds hybrid ML-KEM on 8443, so each
+classic listener is classical end to end and each post-quantum listener is
+post-quantum end to end. Every URL serves a demo page that draws the request's two hops, browser to load
 balancer and load balancer to server, each coloured amber for classical or
 green for post-quantum. `validate.sh` checks each listener with the
 `openssl` on your workstation. Both load balancers log the key exchange of
@@ -37,7 +39,7 @@ the lab.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
-  <img alt="A workstation with OpenSSL 3.5 connects to an ALB on 443 with the classic policy, which negotiates X25519, and on 8443 with the post-quantum policy, which negotiates X25519MLKEM768. It connects to an NLB on the same two ports. Both load balancers use one ACM certificate and write each handshake's key exchange to an S3 bucket that logs.sh reads. The ALB reaches the NGINX backend with ML-KEM from both listeners. The NLB follows each listener's policy. The backend sits in a private subnet and reaches out through a NAT gateway." src="architecture-light.svg">
+  <img alt="A workstation with OpenSSL 3.5 connects to an ALB on 443 with the classic policy, which negotiates X25519, and on 8443 with the post-quantum policy, which negotiates X25519MLKEM768. It connects to an NLB on the same two ports. Both load balancers use one ACM certificate and write each handshake's key exchange to an S3 bucket that logs.sh reads. Both load balancers reach the NGINX backend with X25519 on 443, where it offers only classical groups, and with X25519MLKEM768 on 8443. The backend sits in a private subnet and reaches out through a NAT gateway." src="architecture-light.svg">
 </picture>
 
 Regenerate the diagrams with `python make_diagram.py`.
@@ -75,7 +77,7 @@ fetched through the same listener with `curl`.
 
 | # | Listener | Client | ALB negotiated | ALB backend hop | NLB negotiated | NLB backend hop |
 |---|---|---|---|---|---|---|
-| 1 | 443 classic | default | X25519 | **X25519MLKEM768** | X25519 | X25519 |
+| 1 | 443 classic | default | X25519 | X25519 | X25519 | X25519 |
 | 2 | 8443 PQ | default | **X25519MLKEM768** | X25519MLKEM768 | **X25519MLKEM768** | X25519MLKEM768 |
 | 3 | 8443 PQ | X25519 only | X25519 | X25519MLKEM768 | X25519 | X25519MLKEM768 |
 | 4 | 443 classic | ML-KEM only | refused | – | refused | – |
@@ -90,12 +92,18 @@ What to take from it:
   with a classical exchange. Switching a listener is safe for old clients.
 * **Test 4:** the classic listener has no ML-KEM at all. A client that
   insists on it gets no handshake.
-* **The connection to the target differs between ALB and NLB.** The ALB
-  reached the backend with **X25519MLKEM768 from both listeners**, including
-  the classic one. The NLB **follows the listener**: X25519 behind 443 and
-  ML-KEM behind 8443. AWS's documentation maps each listener policy to a
-  backend policy but doesn't spell this out. It is what this lab observed
-  in us-east-1 in December 2026.
+* **The backend hop follows the port.** `validate.sh` checks it: X25519
+  behind 443, X25519MLKEM768 behind 8443, whatever the client offered.
+* **The backend decides the ALB's hop 2, not the listener.** The ALB offers
+  its targets the full hybrid ML-KEM group list from **both** listeners, so
+  when the backend allowed ML-KEM on 443 too, the ALB's classic listener
+  reached it with X25519MLKEM768. The NLB follows the listener: from the
+  classic listener it offers only classical groups. AWS's documentation
+  maps each listener policy to a backend policy but doesn't spell this out
+  (observed in us-east-1 in December 2026). The lab therefore limits 443 on
+  the backend to `X25519:prime256v1:secp384r1`, which makes the ALB match
+  the NLB. To see the ALB's own behaviour again, give the 443 server in
+  `backend.sh.tpl` the same `ssl_ecdh_curve` as 8443.
 
 ## The demo pages
 
@@ -121,14 +129,14 @@ picture says what you are looking at:
 
 | URL | Hop 1 | Hop 2 | The page says |
 |---|---|---|---|
-| `https://pq-alb.<zone>/` | X25519 | **X25519MLKEM768** | Classical from your browser, post-quantum to the server |
+| `https://pq-alb.<zone>/` | X25519 | X25519 | Classical on both hops |
 | `https://pq-alb.<zone>:8443/` | X25519MLKEM768 | X25519MLKEM768 | Post-quantum on both hops |
 | `https://pq-nlb.<zone>/` | X25519 | X25519 | Classical on both hops |
 | `https://pq-nlb.<zone>:8443/` | X25519MLKEM768 | X25519MLKEM768 | Post-quantum on both hops |
 
 <table>
   <tr>
-    <td><img alt="ALB port 443 page: classic listener, hop 1 X25519 in amber, hop 2 X25519MLKEM768 in green" src="images/demo-alb-443.png"></td>
+    <td><img alt="ALB port 443 page: classic listener, both hops X25519 in amber" src="images/demo-alb-443.png"></td>
     <td><img alt="ALB port 8443 page: post-quantum listener, both hops X25519MLKEM768 in green" src="images/demo-alb-8443.png"></td>
   </tr>
   <tr>
@@ -139,7 +147,7 @@ picture says what you are looking at:
 
 A suggested order for a demo is NLB 443, then NLB 8443: the same load
 balancer turns from amber to green by changing only the listener policy.
-Then ALB 443, which is the surprise, then `./logs.sh` to show AWS's own
+The ALB does the same on 443 and 8443. Then `./logs.sh` shows AWS's own
 record of each handshake.
 
 ## Prerequisites
@@ -211,7 +219,7 @@ NOTE: Waiting for every load balancer node to complete TLS handshakes.
 
 #   Listener  Client       Negotiated              Backend hop             Check
 --  --------  -----------  ----------------------  ----------------------  -----
-1   ALB 443   default      TLSv1.3 X25519          TLSv1.3 X25519MLKEM768  PASS
+1   ALB 443   default      TLSv1.3 X25519          TLSv1.3 X25519          PASS
 2   ALB 8443  default      TLSv1.3 X25519MLKEM768  TLSv1.3 X25519MLKEM768  PASS
 3   ALB 8443  X25519 only  TLSv1.3 X25519          TLSv1.3 X25519MLKEM768  PASS
 4   ALB 443   ML-KEM only  refused                 -                       PASS
@@ -324,7 +332,7 @@ free, and the S3 logs are a few kilobytes that expire after 7 days.
 | `01-lb/nlb.tf` | NLB with access logs, TLS 443 and 8443 listeners, target groups, alias record |
 | `01-lb/logs.tf` | S3 log bucket and the policy both log services need |
 | `01-lb/outputs.tf` | Names, policies, bucket, target groups |
-| `01-lb/scripts/backend.sh.tpl` | NGINX on 443 and 8443 with ML-KEM groups, the demo page |
+| `01-lb/scripts/backend.sh.tpl` | NGINX: classical groups on 443, ML-KEM on 8443; the demo page |
 | `lab.env` | The hosted zone name, sourced by the scripts and passed to Terraform |
 | `check_env.sh` | Tools, OpenSSL 3.5 with ML-KEM, AWS login, zone delegation |
 | `apply.sh` / `validate.sh` / `logs.sh` / `destroy.sh` | Lab lifecycle |
@@ -347,8 +355,9 @@ free, and the S3 logs are a few kilobytes that expire after 7 days.
   prints `Negotiated TLS1.3 group: X25519MLKEM768`. On a classical TLS 1.3
   exchange it prints only `Peer Temp Key: X25519`. `validate.sh` reads both.
 * **NGINX needs nothing special on Ubuntu 26.04.** OpenSSL 3.5 offers the
-  hybrid groups by default. The lab still sets `ssl_ecdh_curve` explicitly
-  so the order is visible, and maps the hybrid code points (`0x11ec`
+  hybrid groups by default. The lab sets `ssl_ecdh_curve` per port (one
+  `server` block each, sharing `snippets/lab-site.conf`): classical only on
+  443, hybrid first on 8443. It also maps the hybrid code points (`0x11ec`
   X25519MLKEM768, `0x11eb` SecP256r1MLKEM768, `0x11ed` SecP384r1MLKEM1024) to
   names in case an NGINX build prints them in hex.
 * **Keep TLS 1.2 on a TLS backend behind an NLB.** NLB HTTPS health checks

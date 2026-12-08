@@ -39,8 +39,14 @@ resource "aws_iam_instance_profile" "backend" {
 #
 # NGINX serves the demo page with TLS on two ports:
 #
-#   443   from the classic listeners       (ALB 443, NLB 443)
-#   8443  from the post-quantum listeners  (ALB 8443, NLB 8443)
+#   443   from the classic listeners       (ALB 443, NLB 443), classical
+#         groups only
+#   8443  from the post-quantum listeners  (ALB 8443, NLB 8443), hybrid
+#         ML-KEM first
+#
+# Limiting 443 matters for the ALB: it offers its targets ML-KEM from every
+# listener, so the backend is what keeps the classic listener classical on
+# both hops.
 #
 # The page draws both hops of the request. Hop 1, browser to load
 # balancer, comes from the listener's policy: the backend never sees that
